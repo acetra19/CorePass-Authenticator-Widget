@@ -1,70 +1,146 @@
 # CorePass Authenticator Widget
 
-Reference implementation for **CorePass** QR login and `/passkey/data` verification.  
-Use this to integrate CorePass into your own app or as a starting point for your own SDK.
+Reusable Node.js toolkit for **CorePass QR login** and **passkey/KYC payload verification**.
 
-- **QR login:** Backend creates a session and a `corepass:login?...` URI → frontend shows it as QR → CorePass app scans and POSTs to callback URL → frontend polls the session and redirects on success.
-- **Passkey endpoint:** `POST /corepass/passkey-data` with Ed448 signature verification (canonical JSON, CoreID / `X-Public-Key`, timestamp window).
+The repository now has two roles:
 
-Everything is intentionally **simple and explicit** – Node.js + Express, no frameworks.
+- **npm package API** for Express-based integrations.
+- **demo app** that shows the QR login flow end to end.
 
----
+The QR code is generated **locally inside the project** with the `qrcode` package. No third-party QR image service is used. On mobile devices the demo uses a dedicated CorePass **app-link** deeplink instead of the QR callback URI, so the same phone can open the CorePass app directly and return the result through query parameters.
 
-## 1. Use cases
+## What is included
 
-- **Exchanges / dApps** that want a “Login with CorePass” button.
-- **Backends** that want to verify **KYC / passkey data** from CorePass before creating or upgrading a user.
-- **SDK authors** who need a concrete, working reference for:
-  - QR login flow (session + QR + callback + polling)
-  - `/passkey/data`-style Ed448 signature verification.
+- `createCorePassClient(...)`
+  Creates and tracks login sessions in memory.
+- `createCorePassRouter(...)`
+  Mountable Express router for session creation, callback handling, polling and `/corepass/passkey-data`.
+- `createDemoApp(...)`
+  Demo server with static pages for local testing.
+- `generateQrCodeDataUrl(...)`
+  Generates a PNG data URL directly from the `corepass:login` URI.
+- `verifyPasskeySignature(...)`
+  Verifies Ed448 signed CorePass passkey payloads.
 
-This is **not** a production-ready auth system – it is a **reference implementation**.
+## Install
 
----
+```bash
+npm install
+```
 
-## 2. Architecture overview
+## Run the demo
 
-- **Backend (`src/server.js`):**
-  - Express app with JSON parsing and simple request logging.
-  - Uses `createCorePassClient` for session creation and tracking.
-  - Exposes:
-    - `POST /auth/corepass/session` – create login session + `corepass:login` URI
-    - `POST /auth/corepass/callback` – CorePass callback after QR scan
-    - `GET /auth/corepass/session/:id` – polling endpoint for the frontend
-    - `POST /corepass/passkey-data` – cryptographically verified passkey/KYC endpoint
+```bash
+npm run dev
+```
 
-- **CorePass client (`src/corepass-auth-server.js`):**
-  - Builds `corepass:login?sess=...&conn=...&type=callback`.
-  - Stores sessions in memory (`pending` → `authenticated`).
-  - Simple JSON audit logger to stdout.
+Default URL: `http://localhost:3000`
 
-- **Passkey module (`src/corepass-passkey.js`):**
-  - Canonicalizes JSON (recursive key sorting).
-  - Derives Ed448 public key from CoreID or `X-Public-Key` header.
-  - Verifies signatures with `@noble/curves/ed448`.
-  - Checks timestamp against a 10‑minute window.
+### Test the mobile view on your local network
 
-- **Frontend (`src/public/index.html` + `success.html`):**
-  - Plain HTML + JS.
-  - Uses public QR image API: `https://api.qrserver.com/v1/create-qr-code/`.
-  - Polls `GET /auth/corepass/session/:id` every 2s, redirects to `success.html` on success.
+To test the mobile UI and the CorePass app-link flow on a phone, replace `localhost` with the current local IP address of your development machine and open that address on the phone.
 
----
+Example:
 
-## 3. Endpoints
+```bash
+APP_BASE_URL=http://192.168.178.42:3000 npm run dev
+```
 
-Base URL: whatever you set in `APP_BASE_URL` (for mobile tests) or `http://localhost:3000` (default).
+Then open `http://192.168.178.42:3000` on the phone browser. This works when the phone and the development machine are in the same local network. `localhost` on the phone points to the phone itself, not to your computer.
 
-### 3.1 QR login
+Optional environment variables:
 
-#### `POST /auth/corepass/session`
+- `APP_PORT`
+- `PORT`
+- `APP_BASE_URL`
+- `COREPASS_SESSION_TTL_MS`
 
-Creates a new login session.
+## Package usage
 
-**Response:**
+```js
+const express = require("express");
+const { createCorePassRouter } = require("corepass-authenticator-widget");
+
+const app = express();
+
+app.use(
+  createCorePassRouter({
+    appBaseUrl: "https://your-app.example",
+    callbackPath: "/auth/corepass/callback",
+    sessionLifetimeMs: 5 * 60 * 1000
+  })
+);
+
+app.listen(3000);
+```
+
+This exposes:
+
+- `POST /auth/corepass/session`
+- `POST /auth/corepass/callback`
+- `GET /auth/corepass/session/:id`
+- `POST /corepass/passkey-data`
+
+`POST /auth/corepass/session` returns:
 
 ```json
 {
-  "sessionId": "…",
-  "loginUri": "corepass:login?sess=...&conn=...&type=callback"
+  "sessionId": "9ebdf5d1807f8e1cf80d7f9d7a07d590",
+  "loginUri": "corepass:login/?sess=...&conn=...&type=callback",
+  "appLinkUri": "corepass:login/?sess=...&conn=...&type=app-link",
+  "qrCodeDataUrl": "data:image/png;base64,...",
+  "createdAt": "2026-03-16T07:00:00.000Z",
+  "expiresAt": "2026-03-16T07:05:00.000Z"
 }
+```
+
+## Callback verification hook
+
+The demo accepts the callback payload and marks the session as authenticated. If you want stricter validation before a session is accepted, pass a custom `verifyCallback` function:
+
+```js
+app.use(
+  createCorePassRouter({
+    appBaseUrl: "https://your-app.example",
+    verifyCallback: async (payload, context) => {
+      if (!payload.signature) {
+        throw new Error("Missing signature");
+      }
+    }
+  })
+);
+```
+
+## Passkey verification
+
+`POST /corepass/passkey-data` checks:
+
+- required fields
+- timestamp freshness
+- canonical JSON serialization
+- Ed448 signature validity
+- public key resolution from `X-Public-Key` or CoreID
+
+Low-level exports are available too:
+
+```js
+const {
+  verifyPasskeySignature,
+  canonicalizeJson,
+  getPublicKeyFromHeaders
+} = require("corepass-authenticator-widget");
+```
+
+## Development
+
+Run tests:
+
+```bash
+npm test
+```
+
+## Current limitations
+
+- Session storage is in memory only.
+- The demo callback flow is a reference implementation, not a production auth system.
+- Real-world deployments should add persistent storage, signature validation rules for the login callback and replay protection.

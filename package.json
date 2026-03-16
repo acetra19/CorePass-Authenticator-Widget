@@ -1,15 +1,33 @@
 {
   "name": "corepass-authenticator-widget",
   "version": "0.1.0",
-  "private": true,
-  "description": "CorePass Authenticator – reference demo for QR login and passkey verification",
+  "description": "CorePass QR login toolkit for Express apps and passkey verification",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "src"
+  ],
   "scripts": {
     "dev": "node src/server.js",
-    "start": "node src/server.js"
+    "start": "node src/server.js",
+    "test": "node --test"
   },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "corepass",
+    "auth",
+    "qr-code",
+    "express",
+    "passkey"
+  ],
   "dependencies": {
     "@noble/curves": "^2.0.1",
     "dotenv": "^16.4.5",
-    "express": "^4.21.2"
+    "express": "^4.21.2",
+    "qrcode": "^1.5.4"
   }
 }

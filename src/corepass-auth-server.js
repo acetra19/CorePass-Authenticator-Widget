@@ -17,90 +17,161 @@ class ConsoleAuditLogger {
   }
 }
 
-const sessions = new Map();
-
 function generateSessionId() {
   return crypto.randomBytes(16).toString("hex");
 }
 
-function createCorePassClient(config, auditLogger) {
+function normalizeBaseUrl(appBaseUrl) {
+  if (!appBaseUrl || typeof appBaseUrl !== "string") {
+    throw new Error("appBaseUrl is required");
+  }
+
+  return appBaseUrl.replace(/\/+$/, "");
+}
+
+function normalizeCallbackPayload(body) {
+  return {
+    signature: body?.signature,
+    sessionId: body?.session || body?.sessionId,
+    coreId: body?.coreID || body?.coreId
+  };
+}
+
+function getRequestIp(headers) {
+  const ipHeader = headers["x-forwarded-for"] || headers["x-real-ip"] || "";
+  return typeof ipHeader === "string" ? ipHeader.split(",")[0].trim() : "";
+}
+
+function createCorePassClient(config = {}, auditLogger) {
   const logger = auditLogger || new ConsoleAuditLogger();
+  const sessions = new Map();
   const callbackPath = config.callbackPath || "/auth/corepass/callback";
-  const baseUrl = config.appBaseUrl.replace(/\/+$/, "");
+  const baseUrl = normalizeBaseUrl(config.appBaseUrl);
+  const sessionLifetimeMs = config.sessionLifetimeMs ?? 5 * 60 * 1000;
+  const verifyCallback =
+    typeof config.verifyCallback === "function" ? config.verifyCallback : null;
 
   function buildCallbackUrl() {
     return `${baseUrl}${callbackPath}`;
   }
 
-  function createLoginSession() {
-    const sessionId = generateSessionId();
-    const callbackUrl = buildCallbackUrl();
-
-    const loginUri = `corepass:login?` +
-      `sess=${encodeURIComponent(sessionId)}` +
-      `&conn=${encodeURIComponent(callbackUrl)}` +
-      `&type=callback`;
-
-    const record = {
-      id: sessionId,
-      status: "pending",
-      createdAt: new Date()
-    };
-    sessions.set(sessionId, record);
-
-    return { sessionId, loginUri };
-  }
-
-  async function completeLoginFromCallback(body, headers) {
-    const { signature, session, coreID } = body;
-    const record = sessions.get(session);
-
-    if (!record) {
-      await auditLoginFromHeaders(headers, "failure", "unknown", "Unknown session");
-      throw new Error("Unknown CorePass session");
+  function buildLoginUri({
+    sessionId,
+    connectionUrl,
+    type = "callback",
+    coreId = ""
+  }) {
+    if (!sessionId) {
+      throw new Error("sessionId is required");
     }
 
-    if (!signature || !session || !coreID) {
-      await auditLoginFromHeaders(headers, "failure", coreID || "unknown", "Missing signature/session/coreID");
+    if (!connectionUrl) {
+      throw new Error("connectionUrl is required");
+    }
+
+    const encodedCoreId = coreId ? encodeURIComponent(coreId) : "";
+    const actionPath = `login/${encodedCoreId}`;
+
+    return (
+      `corepass:${actionPath}?` +
+      `sess=${encodeURIComponent(sessionId)}` +
+      `&conn=${encodeURIComponent(connectionUrl)}` +
+      `&type=${encodeURIComponent(type)}`
+    );
+  }
+
+  function pruneExpiredSessions(now = Date.now()) {
+    for (const [sessionId, record] of sessions.entries()) {
+      if (record.expiresAt.getTime() <= now) {
+        sessions.delete(sessionId);
+      }
+    }
+  }
+
+  function createLoginSession(options = {}) {
+    pruneExpiredSessions();
+
+    const sessionId = generateSessionId();
+    const callbackUrl = buildCallbackUrl();
+    const createdAt = new Date();
+    const expiresAt = new Date(createdAt.getTime() + sessionLifetimeMs);
+    const loginUri = buildLoginUri({
+      sessionId,
+      connectionUrl: callbackUrl,
+      type: "callback"
+    });
+
+    sessions.set(sessionId, {
+      id: sessionId,
+      status: "pending",
+      createdAt,
+      expiresAt,
+      metadata: options.metadata || null
+    });
+
+    return { sessionId, loginUri, createdAt, expiresAt };
+  }
+
+  async function completeLoginFromCallback(body, headers = {}) {
+    pruneExpiredSessions();
+
+    const payload = normalizeCallbackPayload(body);
+    const { signature, sessionId, coreId } = payload;
+
+    if (!signature || !sessionId || !coreId) {
+      await auditLoginFromHeaders(headers, "failure", coreId || "unknown", "Missing signature/session/coreId");
       throw new Error("Invalid CorePass payload");
     }
 
+    const record = sessions.get(sessionId);
+    if (!record) {
+      await auditLoginFromHeaders(headers, "failure", coreId, "Unknown session");
+      throw new Error("Unknown or expired CorePass session");
+    }
+
+    if (verifyCallback) {
+      await verifyCallback(payload, { headers, session: record });
+    }
+
     record.status = "authenticated";
-    record.coreId = coreID;
+    record.coreId = coreId;
     record.signature = signature;
+    record.authenticatedAt = new Date();
 
-    const user = { id: coreID };
-
+    const user = { id: coreId };
     await auditLoginFromHeaders(headers, "success", user.id);
 
-    return { user };
+    return { user, session: getSession(sessionId) };
   }
 
   function getSession(sessionId) {
+    pruneExpiredSessions();
+
     const record = sessions.get(sessionId);
-    if (!record) return undefined;
+    if (!record) {
+      return undefined;
+    }
 
     const info = {
       id: record.id,
-      status: record.status
+      status: record.status,
+      createdAt: record.createdAt.toISOString(),
+      expiresAt: record.expiresAt.toISOString()
     };
 
     if (record.status === "authenticated" && record.coreId) {
       info.user = { id: record.coreId };
+      info.authenticatedAt = record.authenticatedAt.toISOString();
     }
 
     return info;
   }
 
   async function auditLoginFromHeaders(headers, result, userId, reason) {
-    const ipHeader = headers["x-forwarded-for"] || headers["x-real-ip"] || "";
-    const ip = typeof ipHeader === "string" ? ipHeader.split(",")[0].trim() : "";
-    const userAgent = typeof headers["user-agent"] === "string" ? headers["user-agent"] : "";
-
     await logger.log({
       userId,
-      ip,
-      userAgent,
+      ip: getRequestIp(headers),
+      userAgent: typeof headers["user-agent"] === "string" ? headers["user-agent"] : "",
       timestamp: new Date(),
       result,
       reason
@@ -108,10 +179,12 @@ function createCorePassClient(config, auditLogger) {
   }
 
   return {
+    buildLoginUri,
     createLoginSession,
     completeLoginFromCallback,
     getSession,
-    auditLoginFromHeaders
+    auditLoginFromHeaders,
+    pruneExpiredSessions
   };
 }
 

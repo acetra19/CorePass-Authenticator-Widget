@@ -146,5 +146,8 @@ async function handlePasskeyData(req, res) {
 }
 
 module.exports = {
+  canonicalizeJson,
+  getPublicKeyFromHeaders,
+  verifyPasskeySignature,
   handlePasskeyData
 };
